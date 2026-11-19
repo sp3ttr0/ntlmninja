@@ -14,6 +14,11 @@ jobs:
         run: bash -n ntlmninja.sh
       - name: Run offline unit tests
         run: python3 -m unittest discover -s tests -v
+
+  tmux-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
       - name: Install tmux for the rollback smoke test
         run: |
           sudo apt-get update
