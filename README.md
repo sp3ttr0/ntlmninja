@@ -14,9 +14,27 @@ Checks SMB signing with NetExec. The optional full workflow manages Responder an
 ./ntlmninja.sh -h
 ```
 
-Scan-only is the default. Use one IPv4 or IPv6 address or canonical CIDR per line. Blank lines and `#` comments are allowed. Results and logs are saved under `./ntlmninja-runs/`. See `scan-summary.tsv` for SMB signing observations and reported scanner errors. Missing observations are inconclusive.
+By default, ntlmninja stops after the SMB signing scan. Use one IPv4 or IPv6 address or canonical CIDR per line. Blank lines and `#` comments are allowed. Results and logs are saved under `./ntlmninja-runs/`. See `scan-summary.tsv` for SMB signing observations and reported scanner errors. Missing observations are inconclusive.
 
-Full mode requires explicit opt-in with `-R`. It backs up and changes `/etc/responder/Responder.conf`. To clean up after a full run, stop the session with `-k`, then restore with `-r BACKUP_FILE`. Keep `Responder.conf.backup` and `Responder.conf.updated` together.
+With `-R`, ntlmninja starts Responder and ntlmrelayx in tmux only if the scan succeeds and reports at least one candidate. It backs up and changes `/etc/responder/Responder.conf` before starting them. If the scan reports no candidates, the run ends after the scan. To clean up after a full run, stop the session with `-k`, then restore with `-r BACKUP_FILE`. Keep `Responder.conf.backup` and `Responder.conf.updated` together.
+
+## Flags
+
+| Flag | Purpose |
+| --- | --- |
+| `-f FILE` | Read targets from a file. Required for scans. |
+| `-s` | Explicitly select scan-only mode, the default. |
+| `-o DIR` | Set the output directory. Defaults to `./ntlmninja-runs/`. |
+| `-R` | Opt in to the full workflow. |
+| `-i INTERFACE` | Select the Responder interface. Requires `-R`. Defaults to automatic detection. |
+| `-x` | Select ntlmrelayx interactive mode. Requires `-R`. |
+| `-a` | Attach to the existing tmux session. |
+| `-k` | Stop the existing tmux session. |
+| `-r BACKUP_FILE` | Restore the Responder configuration from a saved backup. |
+| `-C` | Disable colored output. |
+| `-h` | Show command-line help. |
+
+Use `-a`, `-k`, and `-r` as separate actions. The `-s` and `-R` flags are mutually exclusive.
 
 ## Offline checks
 
