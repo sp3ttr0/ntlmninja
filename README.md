@@ -30,3 +30,7 @@ With tmux installed, run the rollback smoke test separately.
 ```bash
 python3 tests/tmux_smoke.py
 ```
+
+## Disclaimer
+
+Use this tool only on systems you own or have explicit permission to test. Stay within the agreed testing scope. You are responsible for how you use the tool and for any impact on the systems you test.
