@@ -10,6 +10,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+      - name: Install tmux for the rollback smoke test
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tmux
       - name: Validate Bash syntax
         run: bash -n ntlmninja.sh
       - name: Run offline tests
