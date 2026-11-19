@@ -16,7 +16,11 @@ TARGET_SMB_FILE="vulnerable_smb_targets.txt"
 RESPONDER_CONFIG_FILE="/etc/responder/Responder.conf"
 interactive=false
 network_interface="auto"
-scan_only=false
+scan_only=true
+explicit_scan=false
+SETUP_PENDING=false
+SETUP_SESSION_ID=""
+CONFIG_UPDATE_PENDING=false
 OUTPUT_ROOT="./ntlmninja-runs"
 RUN_DIR=""
 RESTORE_BACKUP=""
@@ -57,6 +61,9 @@ fail() { log "ERROR: $*" >&2 || printf 'Error: %s\n' "$*" >&2; exit 1; }
 finish_run() {
     local result=$?
     trap - EXIT
+    if [ "$SETUP_PENDING" = true ]; then
+        rollback_setup || result=1
+    fi
     if ! release_lock; then
         printf 'Error: could not release lock: %s\n' "$LOCK_DIR" >&2
         result=1
@@ -146,12 +153,13 @@ detect_network_interface() {
 
 # Print help
 print_help() {
-    echo -e "${BLUE}Usage: $0 -f TARGET_FILE [-s] [-o OUTPUT_DIR] [-i NETWORK_INTERFACE] [-x]${RESET}"
+    echo -e "${BLUE}Usage: $0 -f TARGET_FILE [-s | -R] [-o OUTPUT_DIR] [-i NETWORK_INTERFACE] [-x]${RESET}"
     echo "       $0 -r BACKUP_FILE"
     echo "       $0 -a | -k"
     echo '  -a / -k  Attach to / stop the existing session, then exit.'
     echo '  -C   Disable color (also disabled for redirected output or NO_COLOR).'
-    echo '  -s   Scan only; do not change configuration or start tmux/services.'
+    echo '  -s   Scan only (default). No system configuration changes or tmux session.'
+    echo '  -R   Explicitly opt in to the full relay workflow.'
     echo '  -o   Parent directory for unique run directories (default: ./ntlmninja-runs).'
     echo '  -r   Restore Responder configuration from a previously saved backup and exit.'
     echo -e "  ${YELLOW}-f TARGET_FILE${RESET}         (Required for scans) One IP address or canonical CIDR per line; # comments allowed."
@@ -246,7 +254,51 @@ run_netexec() {
     else
         log 'No hosts reported with signing not required. Unreachable hosts and per-host errors remain inconclusive.' || return 1
     fi
+    summarize_scan > "$RUN_DIR/scan-summary.tsv" || fail 'Cannot write scan coverage summary.'
+    log "Scan coverage summary: $RUN_DIR/scan-summary.tsv (unreported scope remains inconclusive)." || return 1
     RUN_STATUS=scan-complete
+}
+
+# Interpret recognizable NetExec SMB records only. Keep the raw log as evidence.
+summarize_scan() {
+    python3 - "$RUN_DIR/attack.log" "$TARGET_SMB_FILE" <<'PYTHON'
+import ipaddress
+import re
+import sys
+from collections import defaultdict
+
+ansi = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+outcomes = defaultdict(set)
+
+with open(sys.argv[2], encoding="utf-8", errors="replace") as candidates:
+    for line in candidates:
+        try:
+            address = ipaddress.ip_address(line.strip())
+        except ValueError:
+            continue
+        outcomes[address].add("signing_not_required")
+
+with open(sys.argv[1], encoding="utf-8", errors="replace") as log:
+    for line in log:
+        line = ansi.sub("", line).strip()
+        fields = line.split(maxsplit=3)
+        if len(fields) != 4 or fields[0] != "SMB" or not fields[2].isdigit():
+            continue
+        try:
+            address = ipaddress.ip_address(fields[1])
+        except ValueError:
+            continue
+        if re.search(r"\(signing:\s*True\)", fields[3], re.I):
+            outcomes[address].add("signing_required")
+        if re.search(r"\(signing:\s*False\)", fields[3], re.I):
+            outcomes[address].add("signing_not_required")
+        if re.search(r"(?:^|\s)\[-\](?:\s|$)", fields[3]):
+            outcomes[address].add("scanner_error")
+
+print("address\tobservations")
+for address in sorted(outcomes, key=lambda address: (address.version, int(address))):
+    print(f"{address}\t{','.join(sorted(outcomes[address]))}")
+PYTHON
 }
 
 # Edit Responder.conf file
@@ -265,18 +317,21 @@ edit_responder_conf() {
         printf '[*] Responder configuration already set; backup: %s\n' "$backup"
         return 0
     fi
-    replace_config "$desired" || fail "Configuration update failed. Backup: $backup"
+    CONFIG_UPDATE_PENDING=true
+    replace_config "$desired" "$backup" || fail "Configuration update failed. Backup: $backup"
     printf '[+] Configuration updated and verified. Backup: %s\n' "$backup"
     printf '[*] Restore later with: %q -r %q\n' "$0" "$backup"
 }
 
 # Stage alongside the destination for an atomic rename; preserve its metadata.
 replace_config() {
-    local source="$1" staged
+    local source="$1" expected_current="$2" staged
     [ -f "$RESPONDER_CONFIG_FILE" ] && [ ! -L "$RESPONDER_CONFIG_FILE" ] || return 1
     staged=$(mktemp "${RESPONDER_CONFIG_FILE}.ntlmninja.XXXXXXXX") || return 1
     if ! cp -p "$RESPONDER_CONFIG_FILE" "$staged" ||
        ! cat "$source" > "$staged" || ! cmp -s "$source" "$staged" ||
+       [ -L "$RESPONDER_CONFIG_FILE" ] ||
+       ! cmp -s "$expected_current" "$RESPONDER_CONFIG_FILE" ||
        ! mv -f "$staged" "$RESPONDER_CONFIG_FILE"; then
         rm -f "$staged"
         return 1
@@ -304,14 +359,42 @@ restore_config() {
     fi
     [ -f "$expected" ] && [ -r "$expected" ] && [ ! -L "$expected" ] || fail 'Missing trusted post-change snapshot (Responder.conf.updated); restoration cancelled.'
     cmp -s "$expected" "$RESPONDER_CONFIG_FILE" || fail 'Configuration differs from this run’s post-change snapshot. It may have been edited since the run; restoration cancelled without overwriting it.'
-    replace_config "$RESTORE_BACKUP" || fail 'Configuration restoration failed.'
+    replace_config "$RESTORE_BACKUP" "$expected" || fail 'Configuration restoration failed.'
     printf '[+] Responder configuration restored and verified.\n'
+}
+
+rollback_setup() {
+    local backup="$RUN_DIR/Responder.conf.backup"
+    local desired="$RUN_DIR/Responder.conf.updated"
+    if [ -n "$SETUP_SESSION_ID" ]; then
+        if ! tmux kill-session -t "$SETUP_SESSION_ID"; then
+            printf 'Error: could not stop the session created during failed setup. Backup: %s\n' "$backup" >&2
+            return 1
+        fi
+        SESSION_ATTEMPTED=false
+    fi
+
+    [ "$CONFIG_UPDATE_PENDING" = true ] || return 0
+    if [ ! -L "$RESPONDER_CONFIG_FILE" ] && cmp -s "$backup" "$RESPONDER_CONFIG_FILE"; then
+        return 0
+    fi
+    if replace_config "$backup" "$desired"; then
+        printf 'Restored Responder configuration after failed setup.\n' >&2
+        return 0
+    fi
+    printf 'Error: automatic configuration rollback could not safely complete. Backup: %s\n' "$backup" >&2
+    return 1
 }
 
 # Capture pane IDs so custom tmux base indexes do not affect targeting.
 prepare_tmux_layout() {
-    RESPONDER_PANE=$(tmux new-session -d -s "$SESSION_NAME" -n tools \
-        -c "$RUN_DIR" -P -F '#{pane_id}') || return 1
+    local created session_id
+    created=$(tmux new-session -d -s "$SESSION_NAME" -n tools \
+        -c "$RUN_DIR" -P -F '#{session_id} #{pane_id}') || return 1
+    read -r session_id RESPONDER_PANE <<< "$created"
+    [[ "$session_id" =~ ^\$[0-9]+$ ]] || return 1
+    SETUP_SESSION_ID="$session_id"
+    [[ "$RESPONDER_PANE" =~ ^%[0-9]+$ ]] || return 1
     RELAY_PANE=$(tmux split-window -h -t "$RESPONDER_PANE" \
         -c "$RUN_DIR" -P -F '#{pane_id}') || return 1
     tmux select-layout -t "$RESPONDER_PANE" even-horizontal || return 1
@@ -349,6 +432,7 @@ run_smb_relay_attack() {
     tmux send-keys -t "$RELAY_PANE" "$relay_command" C-m || return 1
 
     log 'Attaching to tmux. Detach leaves processes running; use -k to stop and -r to restore configuration.' || return 1
+    SETUP_PENDING=false
     release_lock || return 1
     tmux attach-session -t "$SESSION_NAME" || return 1
     RUN_STATUS=attachment-ended
@@ -357,13 +441,14 @@ run_smb_relay_attack() {
 parse_args() {
     local opt OPTIND=1 run_options=false actions=0 interface_given=false
     configure_colors
-    while getopts ":f:hi:xso:r:akC" opt; do
+    while getopts ":f:hi:xsRo:r:akC" opt; do
         case $opt in
         f) TARGET_FILE="$OPTARG"; run_options=true ;;
         h) print_help; exit 0 ;;
         i) network_interface="$OPTARG"; run_options=true; interface_given=true; [ -n "$network_interface" ] || fail 'Interface cannot be empty.' ;;
         x) interactive=true; run_options=true ;;
-        s) scan_only=true; run_options=true ;;
+        s) explicit_scan=true; run_options=true ;;
+        R) scan_only=false; run_options=true ;;
         o) OUTPUT_ROOT="$OPTARG"; run_options=true; [ -n "$OUTPUT_ROOT" ] || fail 'Output directory cannot be empty.' ;;
         r) RESTORE_BACKUP="$OPTARG"; actions=$((actions+1)); [ -n "$RESTORE_BACKUP" ] || fail 'Backup path cannot be empty.' ;;
         a) SESSION_ACTION=attach; actions=$((actions+1)) ;;
@@ -386,8 +471,9 @@ parse_args() {
     if [ "$actions" -gt 1 ] || { [ "$actions" -gt 0 ] && [ "$run_options" = true ]; }; then
         fail 'Use exactly one of -a, -k, or -r separately from scan options.'
     fi
-    [ "$scan_only" != true ] || [ "$interactive" != true ] || fail '-s and -x cannot be combined.'
-    [ "$scan_only" != true ] || [ "$interface_given" != true ] || fail '-i is not used by NetExec scan-only mode; omit it.'
+    [ "$scan_only" = true ] || [ "$explicit_scan" != true ] || fail '-s and -R cannot be combined.'
+    [ "$scan_only" != true ] || [ "$interactive" != true ] || fail '-x requires explicit full mode (-R).'
+    [ "$scan_only" != true ] || [ "$interface_given" != true ] || fail '-i requires explicit full mode (-R).'
 }
 
 manage_session() {
@@ -512,6 +598,7 @@ main() {
         exit 0
     fi
 
+    SETUP_PENDING=true
     edit_responder_conf || exit 1
     
     sleep 5

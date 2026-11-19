@@ -34,8 +34,8 @@ exit "${SCAN_EXIT:-0}"
         path.write_text('#!/bin/bash\n' + body)
         path.chmod(0o755)
 
-    def run_scan(self, **env):
-        return subprocess.run(['bash', str(SCRIPT), '-s', '-f', str(self.targets),
+    def run_scan(self, *flags, **env):
+        return subprocess.run(['bash', str(SCRIPT), *flags, '-f', str(self.targets),
                                '-o', str(self.reports)], env=dict(self.env, **env),
                               capture_output=True, text=True)
 
@@ -52,8 +52,8 @@ exit "${SCAN_EXIT:-0}"
         return result, config, run
 
     def test_fresh_runs_and_scan_only(self):
-        for _ in range(2):
-            result = self.run_scan()
+        for flags in ((), ('-s',)):
+            result = self.run_scan(*flags)
             self.assertEqual(result.returncode, 0, result.stderr)
         runs = list(self.reports.iterdir())
         self.assertEqual(len(runs), 2)
@@ -137,7 +137,8 @@ exit "${SCAN_EXIT:-0}"
     def test_argument_errors(self):
         for args in (['-f'], ['-z'], ['-s', '-x'], ['-s', '-i', 'eth0'],
                      ['-a', '-k'], ['-r', 'backup', '-o', 'output'],
-                     ['-i', ''], ['-o', ''], ['unexpected']):
+                     ['-i', ''], ['-o', ''], ['unexpected'], ['-s', '-R'], ['-R', '-s'],
+                     ['-i', 'eth0'], ['-x']):
             with self.subTest(args=args):
                 result = subprocess.run(['bash', str(SCRIPT), *args], env=self.env,
                                         capture_output=True, text=True)
@@ -227,7 +228,7 @@ exit "${SCAN_EXIT:-0}"
         self.env['TMUX_COMMAND_LOG'] = str(commands)
         self.mock('tmux', '''printf '%s\\n' "$*" >> "$TMUX_COMMAND_LOG"
 case "$1" in
-    new-session) printf '%%41\\n' ;;
+    new-session) printf '$7 %%41\\n' ;;
     split-window) printf '%%58\\n' ;;
 esac
 ''')
@@ -244,7 +245,7 @@ esac
 
     def test_split_failure_stops_layout_setup(self):
         self.mock('tmux', '''case "$1" in
-    new-session) printf '%%41\\n' ;;
+    new-session) printf '$7 %%41\\n' ;;
     split-window) exit 1 ;;
     *) echo 'unexpected later command' >&2; exit 99 ;;
 esac
@@ -254,6 +255,73 @@ esac
             'test', str(SCRIPT), str(self.root)], env=self.env, capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn('unexpected later command', result.stderr)
+
+    def test_scan_coverage_summary(self):
+        self.targets.write_text('192.0.2.0/24\n2001:db8::1\n')
+        self.mock('nxc', """printf '192.0.2.1\n' "$4"
+printf '\\033[34mSMB\\033[0m 192.0.2.1 445 HOST [*] (signing:False)\n'
+printf 'SMB 192.0.2.2 445 HOST [*] (signing:True)\n'
+printf 'SMB 192.0.2.3 445 HOST [-] Connection error\n'
+printf 'SMB 192.0.2.3 445 HOST [-] Connection error\n'
+printf 'SMB 2001:db8::1 445 HOST [*] (signing:True)\n'
+printf 'SMB 192.0.2.4 445 HOST Unexpected output\n'
+""")
+        result = self.run_scan()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        summary = next(self.reports.glob('*/scan-summary.tsv')).read_text()
+        self.assertEqual(summary.splitlines(), [
+            'address\tobservations', '192.0.2.1\tsigning_not_required',
+            '192.0.2.2\tsigning_required', '192.0.2.3\tscanner_error',
+            '2001:db8::1\tsigning_required',
+        ])
+        self.assertIn('unreported scope remains inconclusive', result.stdout)
+
+    def test_failed_setup_rolls_back_only_its_own_changes(self):
+        config = self.root / 'Responder.conf'
+        original = 'SMB = On\nHTTP = On\n'
+        self.mock('ip', 'exit 0\n')
+        self.mock('sleep', 'exit 0\n')
+        self.env['TEST_CONFIG'] = str(config)
+        for failure in ('split-window', 'new-session', 'later-edit'):
+            with self.subTest(failure=failure):
+                config.write_text(original)
+                calls = self.root / f'{failure}.calls'
+                self.mock('tmux', """printf '%s\n' "$*" >> "$TEST_CALLS"
+case "$1" in
+    has-session) exit 1 ;;
+    new-session)
+        [ "$TEST_FAILURE" != new-session ] || exit 1
+        printf '$7 %%41\n' ;;
+    split-window)
+        if [ "$TEST_FAILURE" = later-edit ]; then
+            printf '# later edit\n' >> "$TEST_CONFIG"
+        fi
+        exit 1 ;;
+    kill-session) [ "$3" = '$7' ] ;;
+    *) exit 99 ;;
+esac
+""")
+                result = subprocess.run([
+                    'bash', '-c',
+                    'source "$1"; RESPONDER_CONFIG_FILE="$2"; '
+                    'validate_privileges() { :; }; shift 2; main "$@"',
+                    'test', str(SCRIPT), str(config), '-R', '-i', 'eth0',
+                    '-f', str(self.targets), '-o', str(self.reports / failure),
+                ], env=dict(self.env, TEST_CALLS=str(calls), TEST_FAILURE=failure),
+                    capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('Session setup or attachment failed', result.stderr)
+                if failure == 'later-edit':
+                    self.assertEqual(config.read_text(),
+                                     original.replace('On', 'Off') + '# later edit\n')
+                    self.assertIn('rollback could not safely complete', result.stderr)
+                else:
+                    self.assertEqual(config.read_text(), original)
+                self.assertEqual('kill-session -t $7' in calls.read_text(),
+                                 failure != 'new-session')
+                self.assertFalse(Path(f'{config}.ntlmninja.lock').exists())
+                status = next((self.reports / failure).glob('*/status'))
+                self.assertIn('status=failed', status.read_text())
 
     def test_concurrent_lock_and_release(self):
         config = self.root / 'Responder.conf'
