@@ -24,3 +24,9 @@ Full mode requires explicit opt-in with `-R`. It backs up and changes `/etc/resp
 bash -n ntlmninja.sh
 python3 -m unittest discover -s tests -v
 ```
+
+With tmux installed, run the rollback smoke test separately.
+
+```bash
+python3 tests/tmux_smoke.py
+```
