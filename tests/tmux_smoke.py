@@ -1,5 +1,4 @@
-"""Offline rollback smoke test with an isolated real tmux server."""
-from pathlib import Path
+"""Offline legacy session cleanup smoke test with an isolated real tmux server."""
 import shutil
 import subprocess
 import unittest
@@ -8,9 +7,9 @@ from test_workflow import OfflineTestCase, SCRIPT
 
 
 class TmuxSmokeTest(OfflineTestCase):
-    def test_failed_setup_rolls_back_with_real_tmux(self):
+    def test_legacy_session_cleanup_with_real_tmux(self):
         tmux = shutil.which('tmux')
-        self.assertIsNotNone(tmux, 'Install tmux to run the rollback smoke test')
+        self.assertIsNotNone(tmux, 'Install tmux to run the session cleanup smoke test')
 
         socket = str(self.root / 'tmux.sock')
         tmux_args = [tmux, '-S', socket, '-f', '/dev/null']
@@ -20,40 +19,35 @@ class TmuxSmokeTest(OfflineTestCase):
         self.addCleanup(subprocess.run, [*tmux_args, 'kill-server'],
                         env=env, capture_output=True, timeout=10)
 
-        config = self.root / 'Responder.conf'
-        original = 'SMB = On\nHTTP = On\n'
-        config.write_text(original)
-        observed_config = self.root / 'config-at-failure'
-        env.update(TEST_CONFIG=str(config), TEST_OBSERVED_CONFIG=str(observed_config))
-        self.mock('ip', 'exit 0\n')
-        self.mock('sleep', 'exit 0\n')
-        self.mock('tmux', """if [ "$1" = split-window ]; then
-    "$TEST_TMUX" -S "$TEST_TMUX_SOCKET" has-session -t '=smb_relay_attack' || exit 98
-    cp "$TEST_CONFIG" "$TEST_OBSERVED_CONFIG" || exit 98
-    echo 'Injected split-window failure' >&2
-    exit 1
-fi
-exec "$TEST_TMUX" -S "$TEST_TMUX_SOCKET" -f /dev/null "$@"
-""")
+        config, run = self.legacy_config('SMB = On\nHTTP = On\n')
+        for name in ('smb_relay_attack', 'unrelated'):
+            subprocess.run([*tmux_args, 'new-session', '-d', '-s', name, '/bin/sh'],
+                           env=env, check=True, capture_output=True, timeout=10)
 
-        result = subprocess.run([
+        self.mock('tmux', 'exec "$TEST_TMUX" -S "$TEST_TMUX_SOCKET" -f /dev/null "$@"\n')
+        command = [
             'bash', '-c',
             'source "$1"; RESPONDER_CONFIG_FILE="$2"; '
             'validate_privileges() { :; }; shift 2; main "$@"',
-            'test', str(SCRIPT), str(config), '-R', '-i', 'eth0',
-            '-f', str(self.targets), '-o', str(self.reports),
-        ], env=env, capture_output=True, text=True, timeout=20)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('Injected split-window failure', result.stderr)
-        self.assertEqual(observed_config.read_text(), 'SMB = Off\nHTTP = Off\n')
-        self.assertEqual(config.read_text(), original)
+            'test', str(SCRIPT), str(config),
+        ]
+        restore = ['-r', str(run / 'Responder.conf.backup')]
+        blocked = subprocess.run(command + restore, env=env, capture_output=True,
+                                 text=True, timeout=10)
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn('Stop the existing session', blocked.stderr)
+        self.assertEqual(config.read_text(), 'SMB = Off\nHTTP = Off\n')
 
-        remaining = subprocess.run([*tmux_args, 'has-session', '-t', '=smb_relay_attack'],
-                                   env=env, capture_output=True, text=True, timeout=10)
-        self.assertEqual(remaining.returncode, 1, remaining.stdout + remaining.stderr)
-        self.assertFalse(Path(f'{config}.ntlmninja.lock').exists())
-        status = next(self.reports.glob('*/status'))
-        self.assertIn('status=failed', status.read_text())
+        for args in (['-k'], restore):
+            result = subprocess.run(command + args, env=env, capture_output=True,
+                                    text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        remaining = subprocess.run([*tmux_args, 'list-sessions', '-F', '#{session_name}'],
+                                   env=env, check=True, capture_output=True, text=True, timeout=10)
+        self.assertEqual(remaining.stdout.splitlines(), ['unrelated'])
+        self.assertEqual(config.read_text(), 'SMB = On\nHTTP = On\n')
+        self.assertFalse(config.with_name('Responder.conf.ntlmninja.lock').exists())
 
 
 if __name__ == '__main__':
