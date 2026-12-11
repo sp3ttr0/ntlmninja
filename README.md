@@ -1,36 +1,46 @@
 # ntlmninja
 
-Checks SMB signing with NetExec.
+NTLM Ninja uses NetExec to check whether SMB hosts require signing. Use explicit scan-only mode (`-s`) for a signing audit. Without `-s`, the script can modify the Responder configuration and start a tmux session when NetExec reports hosts that do not require signing.
 
-## Requirements
+## Scan-only usage
 
-- Bash, Python 3, and NetExec (`nxc`)
-- Recovery actions for older runs require root and tmux
-
-## Usage
+Install Bash, Python 3, and NetExec (`nxc`) and make them available on `PATH`. Scan-only mode does not require root or tmux.
 
 ```bash
-./ntlmninja.sh -f targets.txt
-./ntlmninja.sh -h
+./ntlmninja.sh -s -f targets.txt
+./ntlmninja.sh -s -f targets.txt -o ./results
 ```
 
-Every scan ends after the SMB signing check, including when NetExec reports hosts that do not require signing. Use one IPv4 or IPv6 address or canonical CIDR per line. Blank lines and `#` comments are allowed. Results and logs are saved under `./ntlmninja-runs/`. See `scan-summary.tsv` for SMB signing observations and reported scanner errors. Missing observations are inconclusive.
+Use one IPv4 or IPv6 address or canonical CIDR network per line. Blank lines and comments beginning with `#` are supported, including inline comments. The script normalizes addresses and removes duplicate entries before launching NetExec. Invalid entries stop the run before scanning begins.
 
-To clean up an older run, stop its tmux session with `-k`, then restore its configuration with `-r BACKUP_FILE`. Keep `Responder.conf.backup` and `Responder.conf.updated` together.
+## Scan results
 
-## Flags
+Each run gets its own `run.*` directory under `./ntlmninja-runs/` by default.
+
+| File | Contents |
+| --- | --- |
+| `input-targets.txt` | Snapshot of the supplied target file. |
+| `targets.txt` | Normalized target list passed to NetExec. |
+| `vulnerable_smb_targets.txt` | Hosts NetExec reports as allowing SMB without required signing. |
+| `attack.log` | Combined NetExec output, including any reported scanner errors. |
+| `events.log` | Timestamped messages from NTLM Ninja. |
+| `status` | Final run status and exit code. A successful scan-only run records `status=scan-complete` and `exit_code=0`. |
+
+An empty host list means NetExec reported no hosts with signing optional. Unreachable hosts and per-host errors are inconclusive. Review `attack.log` alongside the host list and check `status` before relying on the results.
+
+## Scan and recovery flags
 
 | Flag | Purpose |
 | --- | --- |
+| `-s` | End the run after checking SMB signing. |
 | `-f FILE` | Read targets from a file. Required for scans. |
-| `-o DIR` | Set the output directory. Defaults to `./ntlmninja-runs/`. |
-| `-a` | Attach to the existing tmux session. |
+| `-o DIR` | Set the parent directory for run output. |
 | `-k` | Stop the existing tmux session. |
 | `-r BACKUP_FILE` | Restore the Responder configuration from a saved backup. |
-| `-C` | Disable colored output. |
+| `-C` | Disable colored output. Color is also disabled for redirected output or when `NO_COLOR` is set. |
 | `-h` | Show command-line help. |
 
-Use `-a`, `-k`, and `-r` as separate actions.
+Recovery requires root and tmux. Stop the existing session with `-k`, then use `-r BACKUP_FILE` separately to restore the configuration. Keep `Responder.conf.backup` and `Responder.conf.updated` together.
 
 ## Offline checks
 
